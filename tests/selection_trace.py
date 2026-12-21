@@ -34,6 +34,10 @@ import traceback
 
 from Xlib import display, Xatom
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True     # no __pycache__ in tests/
+import testnotice
+
 args = sys.argv[1:]
 script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                       '..', 'rfc6238tok')
@@ -131,6 +135,11 @@ def hook():
         report('1.5 s after ' + step)
     ns['root'].destroy()
 
+seconds = int(1.5 * len(steps) + 4)
+testnotice.warn_and_wait('selection_trace.py ' + ' '.join(steps),
+                         'about %d seconds' % seconds)
+notice = testnotice.start_notice('selection_trace.py ' + ' '.join(steps),
+                                 seconds)
 sys.argv = [script, 'Test']
 ns = {'__name__': '__main__', 'TEST_HOOK': hook}
 builtins.input = lambda prompt='': 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
@@ -140,7 +149,11 @@ try:
         for t in (0.2, 1, 2):
             time.sleep(t)
             print('PRIMARY owner after exit:', owner_name(PRIMARY))
+except KeyboardInterrupt:
+    print('\nAborted with Ctrl-C.')
 finally:
     for p in xsel_procs:
         p.terminate()
         p.wait()
+    testnotice.stop_notice(notice)
+testnotice.finished()

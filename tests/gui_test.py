@@ -19,6 +19,10 @@ import os
 import sys
 import types
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True     # no __pycache__ in tests/
+import testnotice
+
 script = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
     os.path.dirname(os.path.abspath(__file__)), '..', 'rfc6238tok')
 
@@ -78,9 +82,19 @@ def hook():
     root.after(1500, root.destroy)
     root.mainloop()
 
+testnotice.warn_and_wait('gui_test.py', 'about 5 seconds')
+notice = testnotice.start_notice('gui_test.py', 5)
 sys.argv = [script, 'Test']
 ns = {'__name__': '__main__', 'TEST_HOOK': hook}
 builtins.input = lambda prompt='': 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
-exec(compile(src, script, 'exec'), ns)
-print('ALL OK' if all(results) else 'FAILURES')
-sys.exit(0 if all(results) else 1)
+try:
+    exec(compile(src, script, 'exec'), ns)
+except KeyboardInterrupt:
+    print('\nAborted with Ctrl-C.')
+    results.append(False)
+finally:
+    testnotice.stop_notice(notice)
+ok = bool(results) and all(results)
+print('ALL OK' if ok else 'FAILURES')
+testnotice.finished(ok)
+sys.exit(0 if ok else 1)

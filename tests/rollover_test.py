@@ -16,28 +16,43 @@ have happened.  Checks:
   - the next code's copy button, pressed about 5 s before the second
     rollover: until the rollover the selection serves the next row; at
     the rollover the selection and highlight move to the current row
-    and the selection gives the copied code
+    and the selection gives the copied code.  Unless --parallel, this
+    is also checked through X with xsel, the way a paste gets it.
 
-Three scenarios run at the same time, each in its own process and
-window: 30 s default timing, 30 s with --anticipate, and an otpauth URI
-with 8 digits, SHA256 and a 60 s period with --anticipate.  Takes about
-2 minutes.  Uses only the RFC 6238 test secret.  Needs an X display;
-replaces whatever is on your clipboard and in your selection.
+Three scenarios, each in its own process and window: 30 s default
+timing, 30 s with --anticipate, and an otpauth URI with 8 digits, SHA256
+and a 60 s period with --anticipate.  By default they run one after
+another (about 4 minutes); --parallel runs them at the same time (about
+2 minutes), but then they take the selection from each other, so the
+selection is only checked inside each window, not through X.
 
-Usage: tests/rollover_test.py [--script path]
+Uses only the RFC 6238 test secret.  Needs an X display (and xsel for
+the X selection check).  Warns first and gives 5 s to abort, shows a
+notice window while it runs, and replaces whatever is on your clipboard
+and in your selection.
+
+Usage: tests/rollover_test.py [--script path] [--parallel]
        tests/rollover_test.py [--script path] --scenario NAME   (one only)
 """
 
+import argparse
 import base64
 import builtins
 import hashlib
 import hmac
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import time
+
+# -I (used for the child processes) leaves the script's directory off
+# sys.path, so add it for testnotice
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True     # no __pycache__ in tests/
+import testnotice
 
 SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
 SCENARIOS = {
@@ -52,29 +67,92 @@ SCENARIOS = {
 SAMPLE_MS = 100     # the user's choice of precision
 WINDOW = 0.2        # allowed delay between expected and first seen rollover
 
-args = sys.argv[1:]
-script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                      '..', 'rfc6238tok')
-if args[:1] == ['--script']:
-    script = os.path.abspath(args[1])
-    args = args[2:]
+argParser = argparse.ArgumentParser(
+    description='Check rfc6238tok code rollovers in real time.')
+argParser.add_argument('--script', default=os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '..', 'rfc6238tok'),
+    help='the rfc6238tok to test (default: ../rfc6238tok)')
+argParser.add_argument('--parallel', action='store_true',
+                       help='run the scenarios at the same time')
+argParser.add_argument('--scenario', choices=sorted(SCENARIOS),
+                       help='run only this scenario')
+# used when this script starts its own children
+argParser.add_argument('--no-notice', action='store_true',
+                       help=argparse.SUPPRESS)
+argParser.add_argument('--no-real-selection', action='store_true',
+                       help=argparse.SUPPRESS)
+cmdArgs = argParser.parse_args()
+script = os.path.abspath(cmdArgs.script)
 
 
-def run_all():
-    """start one process per scenario, wait for all, report"""
-    procs = {}
-    for name in SCENARIOS:
-        procs[name] = subprocess.Popen(
-            [sys.executable, '-I', os.path.abspath(__file__),
-             '--script', script, '--scenario', name])
-    failed = [name for name, p in procs.items() if p.wait() != 0]
+def estimate(name):
+    """the longest a scenario takes: two rollovers plus start-up"""
+    return 2 * SCENARIOS[name][2] + 5
+
+
+def child(name, parallel):
+    cmd = [sys.executable, '-I', os.path.abspath(__file__), '--script',
+           script, '--scenario', name, '--no-notice']
+    if parallel:
+        cmd.append('--no-real-selection')
+    return subprocess.Popen(cmd)
+
+
+def run_all(parallel):
+    """run every scenario in its own process, one after another or all
+    at the same time; report"""
+    names = list(SCENARIOS)
+    if parallel:
+        total = max(estimate(n) for n in names)
+    else:
+        total = sum(estimate(n) for n in names)
+    testnotice.warn_and_wait(
+        'rollover_test.py' + (' --parallel' if parallel else ''),
+        'up to %d minutes %d s' % divmod(total, 60))
+    failed = []
+    procs = []
+    notice = None
+    aborted = False
+    try:
+        if parallel:
+            notice = testnotice.start_notice(
+                'rollover_test.py --parallel: all %d scenarios' % len(names),
+                total)
+            procs = [(n, child(n, True)) for n in names]
+            failed = [n for n, p in procs if p.wait() != 0]
+        else:
+            for i, n in enumerate(names, 1):
+                notice = testnotice.start_notice(
+                    'rollover_test.py: scenario %d of %d: %s'
+                    % (i, len(names), n), estimate(n))
+                p = child(n, False)
+                procs = [(n, p)]
+                if p.wait() != 0:
+                    failed.append(n)
+                testnotice.stop_notice(notice)
+                notice = None
+    except KeyboardInterrupt:
+        aborted = True
+    finally:
+        # also on Ctrl-C: close the test windows and the notice
+        for n, p in procs:
+            if p.poll() is None:
+                p.terminate()
+                p.wait()
+        testnotice.stop_notice(notice)
+    if aborted:
+        print('\nAborted with Ctrl-C.')
+        testnotice.finished()
+        sys.exit(1)
     if failed:
         print('FAILURES in: ' + ', '.join(failed))
-        sys.exit(1)
-    print('ALL OK')
+    else:
+        print('ALL OK')
+    testnotice.finished(not failed)
+    sys.exit(1 if failed else 0)
 
 
-def run_one(name):
+def run_one(name, real_selection):
     seedline, extra, period, digits, algo, lead = SCENARIOS[name]
     key = base64.b32decode(SECRET)
     failures = []
@@ -108,7 +186,43 @@ def run_one(name):
 
     state = {'prev_tok': None, 'prev_next': None, 'rollovers': 0,
              'copied': None, 'pressed': False, 'start': time.time(),
-             'last_progress': 0}
+             'last_progress': 0, 'xsel_before': False, 'pending': 0}
+
+    if real_selection and not shutil.which('xsel'):
+        say('note: xsel not installed, skipping the X selection checks')
+        real_selection = False
+    elif not real_selection:
+        say('note: other test windows may own the selection, so it is '
+            'checked inside this window only, not through X')
+
+    def xsel_check(what, expected):
+        """
+        ask X for the selection, as a paste does, and compare.  xsel
+        gets the text from this very process, so it must not block the
+        Tk loop: start it, then collect its output from root.after()
+        """
+        p = subprocess.Popen(['xsel', '-o', '-p'], stdout=subprocess.PIPE)
+        deadline = time.time() + 2
+        state['pending'] += 1
+
+        def collect():
+            if p.poll() is None:
+                if time.time() < deadline:
+                    ns['root'].after(20, collect)
+                    return
+                p.kill()
+                p.wait()
+                check(what + ': xsel got no answer within 2 s', False)
+            else:
+                got = p.stdout.read().decode()
+                if check('%s: X selection (xsel) gives %r, expected %r'
+                         % (what, got, expected), got == expected):
+                    say('%s: X selection (xsel) gives %s, as expected'
+                        % (what, got))
+            p.stdout.close()
+            state['pending'] -= 1
+
+        collect()
 
     def observe():
         root = ns['root']
@@ -150,6 +264,11 @@ def run_one(name):
                 check('after rollover: selection gives the copied code '
                       '(%s), now current' % state['copied'],
                       sel == state['copied'] == tok)
+                if real_selection:
+                    # nothing else should take the selection now
+                    check('after rollover: highlight is green',
+                          state['litcolor'] == 'green')
+                    xsel_check('after rollover', state['copied'])
                 state['copied'] = None
         elif t - e > WINDOW:
             # outside the rollover window the codes must be exact
@@ -181,6 +300,10 @@ def run_one(name):
             check('before rollover: selection gives the next code',
                   ns['retn_sel_str']('0', '4000') == nxt)
             state['litcolor'] = ns['nextCp'].cget('background')
+            if (real_selection and not state['xsel_before']
+                    and secsleft <= 4.0 and t - e > WINDOW):
+                state['xsel_before'] = True
+                xsel_check('before rollover', nxt)
 
         # press the next row's copy button about 5 s before rollover 2
         if (state['rollovers'] == 1 and not state['pressed']
@@ -198,13 +321,19 @@ def run_one(name):
 
         state['prev_tok'], state['prev_next'] = tok, nxt
         if state['rollovers'] >= 2:
-            check('two rollovers seen', True)
-            root.after(500, root.destroy)
+            finish()
         elif t - state['start'] > 2 * period + 15:
             check('two rollovers within %d s' % (2 * period + 15), False)
             root.destroy()
         else:
             root.after(SAMPLE_MS, observe)
+
+    def finish():
+        """close the window once any xsel checks have been collected"""
+        if state['pending']:
+            ns['root'].after(100, finish)
+        else:
+            ns['root'].after(500, ns['root'].destroy)
 
     def hook():
         ns['root'].after(SAMPLE_MS, observe)
@@ -217,15 +346,35 @@ def run_one(name):
     ns = {'__name__': '__main__', 'TEST_HOOK': hook}
     builtins.input = lambda prompt='': seedline
     say('started; period %d s, lead %.2f s' % (period, lead))
-    exec(compile(src, script, 'exec'), ns)
+    try:
+        exec(compile(src, script, 'exec'), ns)
+    except KeyboardInterrupt:
+        say('aborted with Ctrl-C')
+        sys.exit(1)
 
     if failures:
         say('%d check(s) FAILED' % len(failures))
-        sys.exit(1)
+        return False
     say('OK')
+    return True
 
 
-if args[:1] == ['--scenario']:
-    run_one(args[1])
+if cmdArgs.scenario and cmdArgs.no_notice:
+    # a child of run_all(): the parent shows the warning and notice
+    sys.exit(0 if run_one(cmdArgs.scenario,
+                          not cmdArgs.no_real_selection) else 1)
+elif cmdArgs.scenario:
+    testnotice.warn_and_wait('rollover_test.py --scenario '
+                             + cmdArgs.scenario,
+                             'up to %d s' % estimate(cmdArgs.scenario))
+    notice = testnotice.start_notice(
+        'rollover_test.py: scenario ' + cmdArgs.scenario,
+        estimate(cmdArgs.scenario))
+    try:
+        ok = run_one(cmdArgs.scenario, not cmdArgs.no_real_selection)
+    finally:
+        testnotice.stop_notice(notice)
+    testnotice.finished(ok)
+    sys.exit(0 if ok else 1)
 else:
-    run_all()
+    run_all(cmdArgs.parallel)
