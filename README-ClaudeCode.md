@@ -8,3 +8,4 @@ The following commit IDs were made with changes made by Claude Code:
 - **37b3abb** added otpauth URI support
 - **49e57ab** added --anticipate option and real-time rollover test
 - **d4aac6f** added sequential rollover test and hands-off notices
+- **d69c4da** added README-ClaudeCode.md to list changes attributable primarily to Anthropic's Claude Code
