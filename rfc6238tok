@@ -14,56 +14,109 @@ from tkinter import ttk
 
 
 
-def retn_sel_str(sel_offset, sel_len):
+def retn_sel_str(sel_offset, sel_maxlen):
   """
 
-for completeness, this handles when the program gets asked for part of
-the selection.  Empirically, usually it's starting at 0 for 4000
-chars, but you never know.
+Returns the selection: the text of the token row whose copy button was
+clicked last (currOrNext says which).
+
+Tk asks for up to sel_maxlen characters starting at sel_offset.
+Empirically, usually it's starting at 0 for 4000 chars, but for
+completeness this handles being asked for any part of the text.
 
 """
 
   global tok
+  global nextTok
+  global currOrNext
 
-  currtxt = tok['text']
+  if currOrNext == 'next':
+    currtxt = nextTok['text']
+  else:
+    currtxt = tok['text']
   beg = int(sel_offset)
-  retlen = int(sel_len)
-  # print("want to return starting at ", beg, " and for ", retlen, " chars.")
-  return currtxt[beg:retlen]
+  maxlen = int(sel_maxlen)
+  # print("want to return starting at ", beg, " and up to ", maxlen, " chars.")
+  return currtxt[beg:beg + maxlen]
+
+
+def highlight_button(color):
+  """
+highlight_button - show which copy button was clicked last
+
+Sets the copy button for currOrNext to color (also when the mouse is
+over it), and puts the other copy button back to its normal colors.
+
+"""
+
+  global cp
+  global nextCp
+  global currOrNext
+  global btnDefaultBg
+  global btnDefaultActiveBg
+
+  if currOrNext == 'next':
+    lit, unlit = nextCp, cp
+  else:
+    lit, unlit = cp, nextCp
+
+  lit['background'] = color
+  lit['activebackground'] = color
+  unlit['background'] = btnDefaultBg
+  unlit['activebackground'] = btnDefaultActiveBg
 
 
 def lostsel():
 
   global tokenFor
-  
+
   # print('selection was LOST')
   tokenFor['background'] = 'yellow'
+  highlight_button('yellow')
 
-def copy_handler():
+def copy_handler(which):
   """
-copy_handler - handles pressing the copy button
+copy_handler - handles pressing either copy button
 
-When the user clicks the copy button, sets the clipboard to the current
-token (tok) text and causes the selectionn to be owned
+which is 'curr' for the current token's button (tok) or 'next' for
+the next token's button (nextTok).  Sets the clipboard to that token's
+text, causes the selection to be owned, remembers which row was copied
+in currOrNext so the selection serves that row, and highlights the
+clicked button.
 
 """
 
   global root
   global tok
+  global nextTok
   global tokenFor
+  global currOrNext
+
+  currOrNext = which
+  if which == 'next':
+    copytxt = nextTok["text"]
+  else:
+    copytxt = tok["text"]
 
   root.clipboard_clear()
-  root.clipboard_append(tok["text"])
+  root.clipboard_append(copytxt)
   tokenFor['background'] = 'green'
   # root['background'] = 'green'
   root.selection_own(command=lostsel)
+  highlight_button('green')
 
 
-def calc_tok(totpkey):
-  """ calculate the RFC6238 hash of totpkey """
+def calc_tok(totpkey, stepoffset=0):
+  """
+calculate the RFC6238 hash of totpkey
+
+stepoffset picks a 30 second time step relative to the current one:
+0 for the current token, 1 for the next one.
+
+"""
 
   tnow = round(time.time())
-  tseqno = int(tnow) // 30
+  tseqno = int(tnow) // 30 + stepoffset
   tseqno = struct.pack('>Q', tseqno)
 
   rawhash = hmac.new(totpkey, tseqno, hashlib.sha1)
@@ -87,14 +140,22 @@ def upd(keyval):
 upd - update everything in our window
 
 This appropriately shortens or brings to full size the
- countDownTimer progress bar, updates the TOTP (tok) as
- necessary, and schedules ourselves to be rerun when done
- using after()
+ countDownTimer progress bar, updates the current and next
+ TOTPs (tok and nextTok) as necessary, and schedules ourselves
+ to be rerun when done using after()
+
+At rollover, if the next token's copy button was clicked last,
+the token that was copied is now the current one, so the
+selection and the button highlight move to the current row.
 
 """
 
   global countDownTimer
   global tok
+  global nextTok
+  global currOrNext
+  global shownStep
+  global nextCp
   global horizMagic
 
   tnow = time.time()
@@ -106,6 +167,18 @@ This appropriately shortens or brings to full size the
   # down the timing error
   if ( timerval >= 29 ) or ( timerval <= 1 ) :
     tok['text'] = calc_tok(keyval)
+    nextTok['text'] = calc_tok(keyval, 1)
+
+    # compare time step numbers (the same step calc_tok uses), not
+    # token text: this block runs on several ticks around each
+    # rollover, and two tokens in a row can have the same digits
+    step = round(time.time()) // 30
+    if step != shownStep:
+      shownStep = step
+      if currOrNext == 'next':
+        litcolor = nextCp.cget('background')
+        currOrNext = 'curr'
+        highlight_button(litcolor)
 
   if timerval < 6:
     countDownTimer['style'] = 'red.'+horizMagic
@@ -151,10 +224,11 @@ lin = lin.upper()
 # one incompatibility found is that one base32 string I received
 # was not properly padded, at least according to base64.b32decode()
 # So what I found will fix that is adding some "=" padding. Apparently,
-# the string length has to be a multiple of 8
+# the string length has to be a multiple of 8, so add however many "="
+# are missing to reach the next multiple (none if it already is one)
 
 linlen = len(lin)
-pad_needed = linlen % 8
+pad_needed = (8 - linlen % 8) % 8
 if pad_needed:
   lin += '=' * pad_needed
 
@@ -203,15 +277,37 @@ tok = Label(root,
             font=("Courier New",20)
 )
 
-cp = Button(root, command=copy_handler, text="copy")
+# the next token is a dimmer green so it can't be mistaken for the
+# current one at a glance
+nextTok = Label(root,
+                text=lin,
+                bg='black',
+                fg='#006000',
+                font=("Courier New",20)
+)
+
+cp = Button(root, command=lambda: copy_handler('curr'), text="copy")
+nextCp = Button(root, command=lambda: copy_handler('next'), text="copy")
+
+# normal button colors, to put back on the copy button that isn't
+# highlighted
+btnDefaultBg = cp.cget('background')
+btnDefaultActiveBg = cp.cget('activebackground')
+
+# which token row the selection serves: 'curr' or 'next'
+currOrNext = 'curr'
 
 tokenFor.grid(row=1,columnspan=2)
 tok.grid(row=2,column=0)
 cp.grid(row=2,column=1)
-countDownTimer.grid(row=3,columnspan=2)
+nextTok.grid(row=3,column=0)
+nextCp.grid(row=3,column=1)
+countDownTimer.grid(row=4,columnspan=2)
 
 
+shownStep = round(time.time()) // 30
 tok['text'] = calc_tok(seed)
+nextTok['text'] = calc_tok(seed, 1)
 upd(seed)
 root.mainloop()
 
