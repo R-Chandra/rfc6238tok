@@ -91,6 +91,26 @@ check('60 s period: same code from :00 to :59', a == b)
 check('60 s period: code changes at the next step', b != c)
 check('60 s period: next code equals code 60 s later', nxt == c)
 
+# exact boundary timing, at fake times around a boundary B
+B = 1500                        # a multiple of 30
+def code_at(t, **kw):
+    fake_time.now = t
+    return ns['calc_tok'](key, **kw)
+old, new = code_at(B - 1), code_at(B + 1)
+check('boundary: old and new codes differ', old != new)
+check('boundary: 0.01 s before still the old code '
+      '(round() switched early)', code_at(B - 0.01) == old)
+check('boundary: 0.01 s after is the new code', code_at(B + 0.01) == new)
+check('boundary: exactly at B is the new code', code_at(B) == new)
+check('lead 0.75: 0.76 s before still the old code',
+      code_at(B - 0.76, lead=0.75) == old)
+check('lead 0.75: 0.74 s before is the new code',
+      code_at(B - 0.74, lead=0.75) == new)
+check('lead 0.75: next code 0.74 s before is the code after new',
+      code_at(B - 0.74, lead=0.75, stepoffset=1) == code_at(B + 31))
+fake_time.now = 0
+check('now= overrides the clock', ns['calc_tok'](key, now=B + 0.01) == new)
+
 ns.update(tok={'text': '123456'}, nextTok={'text': '654321'},
           currOrNext='curr')
 for off, n, want in [(0, 4000, '123456'), (2, 3, '345'),

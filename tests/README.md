@@ -16,6 +16,13 @@ never a real seed.
   (`cp`, `nextCp`, `xsel`, `exit`), and prints who owns the selection and the
   clipboard after each one.  Use it to see whether a clipboard manager takes
   the selection.  Needs python-xlib, and xsel for the `xsel` step.
+- `rollover_test.py`: real time, no fake clock.  Runs three real windows at
+  once (30 s, 30 s with `--anticipate`, and an 8 digit SHA256 otpauth URI with
+  a 60 s period and `--anticipate`) and watches each every 0.1 s through two
+  real rollovers.  Checks that each rollover comes within 0.2 s after the
+  expected moment (and prints how far after), that the codes are right at
+  every other sample, the progress bar, and the switch to the current row
+  after copying the next code.  Takes about 2 minutes.
 
-`gui_test.py` and `selection_trace.py` need an X display, and they replace
-whatever is on your clipboard and in your selection.
+`gui_test.py`, `selection_trace.py` and `rollover_test.py` need an X display,
+and they replace whatever is on your clipboard and in your selection.

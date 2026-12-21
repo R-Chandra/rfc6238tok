@@ -8,6 +8,7 @@ import base64
 import struct
 import hashlib
 import urllib.parse
+import argparse
 
 
 from tkinter import *
@@ -186,7 +187,8 @@ message for a URI this program can't use.
   return params
 
 
-def calc_tok(totpkey, stepoffset=0, period=30, digits=6, algorithm='SHA1'):
+def calc_tok(totpkey, stepoffset=0, period=30, digits=6, algorithm='SHA1',
+             lead=0, now=None):
   """
 calculate the RFC6238 hash of totpkey
 
@@ -195,10 +197,18 @@ current token, 1 for the next one.  period (seconds per step), digits
 and algorithm (SHA1, SHA256 or SHA512) default to the values almost
 every service uses.
 
+lead (seconds) makes the step change that much before the real
+boundary (--anticipate).  now is the time to use, so a caller can get
+several tokens for exactly the same moment; it defaults to the
+current time.
+
 """
 
-  tnow = round(time.time())
-  tseqno = int(tnow) // period + stepoffset
+  if now is None:
+    now = time.time()
+  # floor of the real time, not round(): round() switched to the next
+  # step up to half a second before the boundary
+  tseqno = int((now + lead) // period) + stepoffset
   tseqno = struct.pack('>Q', tseqno)
 
   rawhash = hmac.new(totpkey, tseqno, getattr(hashlib, algorithm.lower()))
@@ -216,25 +226,35 @@ every service uses.
   return str(tokenval).zfill(digits)
 
 
-def token_for_step(keyval, stepoffset):
-  """ calc_tok() with the period, digits and algorithm read from stdin """
+def token_for_step(keyval, stepoffset, now):
+  """
+calc_tok() at time now, with the period, digits and algorithm read
+from stdin and the --anticipate lead
+"""
 
   global totpPeriod
   global totpDigits
   global totpAlgo
+  global rollLead
 
   return calc_tok(keyval, stepoffset, period=totpPeriod,
-                  digits=totpDigits, algorithm=totpAlgo)
+                  digits=totpDigits, algorithm=totpAlgo,
+                  lead=rollLead, now=now)
 
 
 def upd(keyval):
   """
 upd - update everything in our window
 
-This appropriately shortens or brings to full size the
- countDownTimer progress bar, updates the current and next
- TOTPs (tok and nextTok) as necessary, and schedules ourselves
- to be rerun when done using after()
+This sets the countDownTimer progress bar to the seconds left,
+ updates the current and next TOTPs (tok and nextTok), and
+ schedules ourselves to be rerun just after the next whole second
+ using after()
+
+All of it works from one "effective time": now plus rollLead (0, or
+0.75 s with --anticipate), so the codes, the selection, the colors
+and the progress bar all switch together at the boundary (or that
+much before it).
 
 At rollover, if the next token's copy button was clicked last,
 the token that was copied is now the current one, so the
@@ -250,50 +270,61 @@ selection and the button highlight move to the current row.
   global nextCp
   global horizMagic
   global totpPeriod
+  global rollLead
 
   tnow = time.time()
+  effnow = tnow + rollLead
 
-  timerval = totpPeriod + 1 - round(tnow) % totpPeriod
-  # had some weird edge cases where the val was stuck for an
-  # extra period if updating only at timer at 0. Four updates
-  # out of 30 possible isn't bad, but would be nice to nail
-  # down the timing error
-  if ( timerval >= totpPeriod - 1 ) or ( timerval <= 1 ) :
-    tok['text'] = token_for_step(keyval, 0)
-    nextTok['text'] = token_for_step(keyval, 1)
+  # recompute both tokens on every tick: it's cheap, and it means a
+  # code can never be left stale (the old refresh-only-near-rollover
+  # approach needed a workaround for codes stuck an extra period,
+  # caused by round() disagreeing with the wake-up time)
+  tok['text'] = token_for_step(keyval, 0, tnow)
+  nextTok['text'] = token_for_step(keyval, 1, tnow)
 
-    # compare time step numbers (the same step calc_tok uses), not
-    # token text: this block runs on several ticks around each
-    # rollover, and two tokens in a row can have the same digits
-    step = round(time.time()) // totpPeriod
-    if step != shownStep:
-      shownStep = step
-      if currOrNext == 'next':
-        litcolor = nextCp.cget('background')
-        currOrNext = 'curr'
-        highlight_button(litcolor)
+  # compare time step numbers (the same step calc_tok uses), not
+  # token text: two tokens in a row can have the same digits
+  step = int(effnow // totpPeriod)
+  if step != shownStep:
+    shownStep = step
+    if currOrNext == 'next':
+      litcolor = nextCp.cget('background')
+      currOrNext = 'curr'
+      highlight_button(litcolor)
 
-  if timerval < 6:
+  secsleft = totpPeriod - (effnow % totpPeriod)
+  if secsleft <= 5:
     countDownTimer['style'] = 'red.'+horizMagic
-  elif timerval < 11:
+  elif secsleft <= 10:
     countDownTimer['style'] = 'yel.'+horizMagic
   else:
     countDownTimer['style'] = 'grn.'+horizMagic
+  countDownTimer["value"] = secsleft
 
-  timerval -= 1
-  countDownTimer["value"] = timerval
-  if timerval <= 0:
-    countDownTimer["value"] = totpPeriod
-    # root.destroy()
-
-  # find number of ms until next second to resched ourselves
-  n = 1000 - round(( tnow % 1 ) * 1000)
-  # print('ms to top of sec: '+str(n))
-  if n < 50:
-    n = 1000
-
-  # sys.stdout.write("{:}\n".format(n))
+  # wake up 5 ms after the next whole effective second, so a rollover
+  # (which is always on a whole effective second) is shown within a
+  # few ms of when it happens
+  n = 1000 - int(((time.time() + rollLead) % 1) * 1000) + 5
   root.after(n, upd, keyval)
+
+# parse the arguments before reading stdin, so --help works on its own
+argParser = argparse.ArgumentParser(
+  description='Show RFC 6238 time based one time passwords (TOTP) in a '
+              'window.  Reads one line from stdin: a base32 seed, '
+              '"secret=" and a seed, or an otpauth://totp/ URI.')
+argParser.add_argument('label', nargs='?',
+                       help='label for the window (default: the otpauth '
+                            'URI\'s label, or "auth tok gen")')
+argParser.add_argument('--anticipate', action='store_true',
+                       help='switch to the next code 0.75 s before the '
+                            'real rollover, to allow for reaction time')
+cmdArgs = argParser.parse_args()
+
+# how many seconds before the real rollover everything switches
+if cmdArgs.anticipate:
+  rollLead = 0.75
+else:
+  rollLead = 0
 
 # lin = sys.stdin.readline()
 lin = input('base32 seed or otpauth URI: ')
@@ -311,9 +342,8 @@ totpAlgo = seedParams['algorithm']
 
 # a label given as an argument wins; otherwise use the otpauth URI's
 # label, if there is one
-# print('length of arg list: ',len(sys.argv))
-if len(sys.argv) > 1 :
-  widgetLabel = sys.argv[1]
+if cmdArgs.label:
+  widgetLabel = cmdArgs.label
 elif seedParams['label']:
   widgetLabel = seedParams['label']
 else:
@@ -334,7 +364,7 @@ countDownTimer = ttk.Progressbar(root,
 countDownTimer["maximum"] = totpPeriod
 # a new TOTP is valid every totpPeriod secs; with the usual 30 that's
 # at the top and bottom of each minute
-countDownTimer["value"] = totpPeriod - (time.time() % totpPeriod) // 1 + 1
+countDownTimer["value"] = totpPeriod - ((time.time() + rollLead) % totpPeriod)
 
 # styles are a tad weird. "Horizontal.TProgressbar" is a magic string
 # for horizontal ttk progress bars. I mostly don't understand it, and
@@ -393,9 +423,10 @@ nextCp.grid(row=3,column=1)
 countDownTimer.grid(row=4,columnspan=2)
 
 
-shownStep = round(time.time()) // totpPeriod
-tok['text'] = token_for_step(seed, 0)
-nextTok['text'] = token_for_step(seed, 1)
+startTime = time.time()
+shownStep = int((startTime + rollLead) // totpPeriod)
+tok['text'] = token_for_step(seed, 0, startTime)
+nextTok['text'] = token_for_step(seed, 1, startTime)
 upd(seed)
 root.mainloop()
 
