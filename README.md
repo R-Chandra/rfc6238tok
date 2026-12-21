@@ -22,3 +22,7 @@ Here is an example of usage:
     gpg2 --decrypt < ~/.config/mfaseeds/google.seed.gpg | rfc6238tok Google
 
 In my environment, gpg2 will automatically invoke gpg-agent and put up a graphical prompt for the encryption key's passphrase for the file.  It may be overkill, but I personally prefer feeding the encrypted file in on the stdin as you see here, instead of giving an argument to GPG so that GPG has no knowledge of the pathname, and therefore cannot alter it in any way.  At most, the access time (atime) may be updated for google.seed.gpg by virtue of the shell opening it for reading.
+
+## Tests
+
+The [tests](tests) directory has scripts that check the token calculation against the RFC 6238 test vectors, exercise the copy buttons, the selection and the rollover in a real window, and trace which program owns the selection (useful for spotting a clipboard manager that takes it).  They use the RFC 6238 test secret, never a real seed.  See [tests/README.md](tests/README.md) for what each one does and what it needs.
