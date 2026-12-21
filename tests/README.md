@@ -6,7 +6,9 @@ can be run from any directory.  They all use the RFC 6238 test secret
 never a real seed.
 
 - `check_logic.py`: no window.  Checks the codes against the RFC 6238 test
-  vectors, the next code, the selection slicing and the base32 padding.
+  vectors (SHA1, SHA256 and SHA512), the next code with 30 and 60 second
+  periods, the selection slicing, the base32 padding, and the parsing of
+  otpauth URIs and the other stdin formats.
 - `gui_test.py`: opens the real window for a few seconds and presses the copy
   buttons from the script.  Checks the clipboard, the selection, the button
   colors and what happens at rollover.

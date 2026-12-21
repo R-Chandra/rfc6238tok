@@ -7,6 +7,7 @@ import hmac
 import base64
 import struct
 import hashlib
+import urllib.parse
 
 
 from tkinter import *
@@ -106,33 +107,124 @@ clicked button.
   highlight_button('green')
 
 
-def calc_tok(totpkey, stepoffset=0):
+def normalize_b32(b32str):
+  """
+normalize_b32 - make a base32 seed acceptable to base64.b32decode()
+
+Removes spaces (many sites show seeds in groups of 4), upper-cases,
+and adds "=" padding.  One incompatibility found is that one base32
+string I received was not properly padded, at least according to
+base64.b32decode().  The string length has to be a multiple of 8, so
+add however many "=" are missing to reach the next multiple (none if
+it already is one).
+
+"""
+
+  b32str = b32str.replace(' ', '').upper()
+  pad_needed = (8 - len(b32str) % 8) % 8
+  return b32str + '=' * pad_needed
+
+
+def parse_seed_line(line):
+  """
+parse_seed_line - work out the seed and TOTP parameters from stdin
+
+line can be:
+  - an otpauth://totp/LABEL?secret=...&algorithm=...&digits=...&period=...
+    URI, as stored by password managers and shown in QR codes
+  - "secret=" followed by the seed (the original JAuth's format)
+  - just the base32 seed
+
+Returns a dict with secret (normalized base32), period, digits,
+algorithm and label (None unless the URI has one).  Anything the line
+doesn't specify keeps the RFC 6238 defaults.  Raises ValueError with a
+message for a URI this program can't use.
+
+"""
+
+  params = {'secret': None, 'period': 30, 'digits': 6,
+            'algorithm': 'SHA1', 'label': None}
+  line = line.strip()
+
+  if line[0:10].lower() == 'otpauth://':
+    uri = urllib.parse.urlsplit(line)
+    if uri.netloc.lower() != 'totp':
+      raise ValueError('only otpauth://totp/ URIs are supported, not '
+                       + repr(uri.netloc) + ' (this program is time based)')
+    label = urllib.parse.unquote(uri.path.lstrip('/'))
+    if label:
+      params['label'] = label
+    query = urllib.parse.parse_qs(uri.query)
+
+    if 'secret' not in query:
+      raise ValueError('otpauth URI has no secret parameter')
+    params['secret'] = query['secret'][0]
+
+    for name in ('digits', 'period'):
+      if name in query:
+        value = query[name][0]
+        if not value.isdigit() or int(value) < 1:
+          raise ValueError('otpauth URI ' + name + ' must be a positive '
+                           'whole number, not ' + repr(value))
+        params[name] = int(value)
+
+    if 'algorithm' in query:
+      value = query['algorithm'][0].upper()
+      if value not in ('SHA1', 'SHA256', 'SHA512'):
+        raise ValueError('otpauth URI algorithm must be SHA1, SHA256 or '
+                         'SHA512, not ' + repr(query['algorithm'][0]))
+      params['algorithm'] = value
+
+  elif line[0:7] == 'secret=':
+    # handle the original JAuth's "secret=...." for the key spec
+    params['secret'] = line[7:]
+
+  else:
+    params['secret'] = line
+
+  params['secret'] = normalize_b32(params['secret'])
+  return params
+
+
+def calc_tok(totpkey, stepoffset=0, period=30, digits=6, algorithm='SHA1'):
   """
 calculate the RFC6238 hash of totpkey
 
-stepoffset picks a 30 second time step relative to the current one:
-0 for the current token, 1 for the next one.
+stepoffset picks a time step relative to the current one: 0 for the
+current token, 1 for the next one.  period (seconds per step), digits
+and algorithm (SHA1, SHA256 or SHA512) default to the values almost
+every service uses.
 
 """
 
   tnow = round(time.time())
-  tseqno = int(tnow) // 30 + stepoffset
+  tseqno = int(tnow) // period + stepoffset
   tseqno = struct.pack('>Q', tseqno)
 
-  rawhash = hmac.new(totpkey, tseqno, hashlib.sha1)
+  rawhash = hmac.new(totpkey, tseqno, getattr(hashlib, algorithm.lower()))
   hashstr = rawhash.hexdigest()
-  variantpicker = hashstr[39]
+  # dynamic truncation: the last hex digit (low 4 bits of the last
+  # byte) picks which 4 bytes of the hash become the token
+  variantpicker = hashstr[-1]
   variant = int(variantpicker, 16)
   startpos = variant << 1
   endpos = startpos + 8
   hashtokstr = hashstr[startpos:endpos]
   tokenval = int(hashtokstr, 16) & 0x7fffffff
-  tokenval %= 10 ** 6
-  tokenstr = str(tokenval)
-  while len(tokenstr) < 6:
-    tokenstr = '0' + tokenstr
+  tokenval %= 10 ** digits
 
-  return tokenstr
+  return str(tokenval).zfill(digits)
+
+
+def token_for_step(keyval, stepoffset):
+  """ calc_tok() with the period, digits and algorithm read from stdin """
+
+  global totpPeriod
+  global totpDigits
+  global totpAlgo
+
+  return calc_tok(keyval, stepoffset, period=totpPeriod,
+                  digits=totpDigits, algorithm=totpAlgo)
 
 
 def upd(keyval):
@@ -157,22 +249,23 @@ selection and the button highlight move to the current row.
   global shownStep
   global nextCp
   global horizMagic
+  global totpPeriod
 
   tnow = time.time()
 
-  timerval = 31 - round(tnow) % 30
+  timerval = totpPeriod + 1 - round(tnow) % totpPeriod
   # had some weird edge cases where the val was stuck for an
-  # extra 30 sec if updating only at timer at 0. Four updates
+  # extra period if updating only at timer at 0. Four updates
   # out of 30 possible isn't bad, but would be nice to nail
   # down the timing error
-  if ( timerval >= 29 ) or ( timerval <= 1 ) :
-    tok['text'] = calc_tok(keyval)
-    nextTok['text'] = calc_tok(keyval, 1)
+  if ( timerval >= totpPeriod - 1 ) or ( timerval <= 1 ) :
+    tok['text'] = token_for_step(keyval, 0)
+    nextTok['text'] = token_for_step(keyval, 1)
 
     # compare time step numbers (the same step calc_tok uses), not
     # token text: this block runs on several ticks around each
     # rollover, and two tokens in a row can have the same digits
-    step = round(time.time()) // 30
+    step = round(time.time()) // totpPeriod
     if step != shownStep:
       shownStep = step
       if currOrNext == 'next':
@@ -190,7 +283,7 @@ selection and the button highlight move to the current row.
   timerval -= 1
   countDownTimer["value"] = timerval
   if timerval <= 0:
-    countDownTimer["value"] = 30
+    countDownTimer["value"] = totpPeriod
     # root.destroy()
 
   # find number of ms until next second to resched ourselves
@@ -202,35 +295,29 @@ selection and the button highlight move to the current row.
   # sys.stdout.write("{:}\n".format(n))
   root.after(n, upd, keyval)
 
+# lin = sys.stdin.readline()
+lin = input('base32 seed or otpauth URI: ')
+print('')
+
+try:
+  seedParams = parse_seed_line(lin)
+except ValueError as err:
+  sys.exit(sys.argv[0] + ': ' + str(err))
+
+lin = seedParams['secret']
+totpPeriod = seedParams['period']
+totpDigits = seedParams['digits']
+totpAlgo = seedParams['algorithm']
+
+# a label given as an argument wins; otherwise use the otpauth URI's
+# label, if there is one
 # print('length of arg list: ',len(sys.argv))
 if len(sys.argv) > 1 :
   widgetLabel = sys.argv[1]
+elif seedParams['label']:
+  widgetLabel = seedParams['label']
 else:
   widgetLabel = 'auth tok gen'
-
-
-# lin = sys.stdin.readline()
-lin = input('base32 seed: ')
-print('')
-
-# handle the original JAuth's "secret=...." for the key spec
-# print("original: >"+lin+"<")
-if ( lin[0:7] == 'secret=' ):
-  lin = lin[7:len(lin)]
-# print("possibly trimmed: >"+lin+"<")
-
-lin = lin.upper()
-
-# one incompatibility found is that one base32 string I received
-# was not properly padded, at least according to base64.b32decode()
-# So what I found will fix that is adding some "=" padding. Apparently,
-# the string length has to be a multiple of 8, so add however many "="
-# are missing to reach the next multiple (none if it already is one)
-
-linlen = len(lin)
-pad_needed = (8 - linlen % 8) % 8
-if pad_needed:
-  lin += '=' * pad_needed
 
 seed = base64.b32decode(lin)
 
@@ -244,9 +331,10 @@ countDownTimer = ttk.Progressbar(root,
                                  orient='horizontal',
                                  length=150,
                                  mode='determinate')
-countDownTimer["maximum"] = 30
-# a new TOTP is valid every 30 secs at the top and bottom of each minute
-countDownTimer["value"] = 30 - (time.time() % 30) // 1 + 1
+countDownTimer["maximum"] = totpPeriod
+# a new TOTP is valid every totpPeriod secs; with the usual 30 that's
+# at the top and bottom of each minute
+countDownTimer["value"] = totpPeriod - (time.time() % totpPeriod) // 1 + 1
 
 # styles are a tad weird. "Horizontal.TProgressbar" is a magic string
 # for horizontal ttk progress bars. I mostly don't understand it, and
@@ -305,9 +393,9 @@ nextCp.grid(row=3,column=1)
 countDownTimer.grid(row=4,columnspan=2)
 
 
-shownStep = round(time.time()) // 30
-tok['text'] = calc_tok(seed)
-nextTok['text'] = calc_tok(seed, 1)
+shownStep = round(time.time()) // totpPeriod
+tok['text'] = token_for_step(seed, 0)
+nextTok['text'] = token_for_step(seed, 1)
 upd(seed)
 root.mainloop()
 
